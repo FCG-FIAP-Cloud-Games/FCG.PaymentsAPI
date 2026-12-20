@@ -2,6 +2,7 @@ using FCG.Payments.Application.Messaging;
 using FCG.Payments.Infrastructure.Data.EF.Context;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace FCG.Payments.Infrastructure.Messaging;
 
@@ -9,10 +10,11 @@ public sealed class PaymentOutboxDispatcher(
     PaymentsDbContext dbContext,
     IPaymentProcessedEventPublisher publisher,
     TimeProvider timeProvider,
+    IOptions<PaymentOutboxOptions> options,
     ILogger<PaymentOutboxDispatcher> logger)
 {
     private const int BatchSize = 20;
-    private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(PaymentOutboxOptions.LeaseSeconds);
 
     public async Task<int> DispatchPendingAsync(CancellationToken cancellationToken = default)
     {
@@ -122,7 +124,8 @@ public sealed class PaymentOutboxDispatcher(
         Guid leaseId,
         CancellationToken cancellationToken)
     {
-        var retrySeconds = Math.Min(60, Math.Pow(2, Math.Min(message.Attempts - 1, 6)));
+        var retrySeconds = Math.Min(options.Value.MaxRetrySeconds,
+            options.Value.InitialRetrySeconds * Math.Pow(2, message.Attempts - 1));
         var nextAttemptAt = timeProvider.GetUtcNow().UtcDateTime.AddSeconds(retrySeconds);
         return dbContext.OutboxMessages
             .Where(candidate => candidate.Id == message.Id && candidate.LeaseId == leaseId && candidate.PublishedAt == null)

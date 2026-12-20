@@ -39,6 +39,13 @@ public static class PaymentsMessagingExtensions
             return services;
         }
 
+        services.AddOptions<PaymentOutboxOptions>()
+            .Bind(configuration.GetSection("PaymentOutbox"))
+            .Validate(o => o.PollingIntervalSeconds is >= 1 and <= 86400 &&
+                o.InitialRetrySeconds >= 1 && o.MaxRetrySeconds >= o.InitialRetrySeconds &&
+                o.MaxRetrySeconds <= 86400,
+                "PaymentOutbox intervals must be 1–86400 seconds and InitialRetrySeconds <= MaxRetrySeconds.")
+            .ValidateOnStart();
         services.AddScoped<PaymentOutboxDispatcher>();
         services.AddHostedService<PaymentOutboxBackgroundService>();
         return services;

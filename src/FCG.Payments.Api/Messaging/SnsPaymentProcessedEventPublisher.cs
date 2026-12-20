@@ -45,7 +45,7 @@ public sealed partial class SnsPaymentProcessedEventPublisher(
                 request.MessageDeduplicationId = message.EventId.ToString();
             }
 
-            var response = await sns.PublishAsync(request, cancellationToken);
+            var response = await PublishWithinBudgetAsync(request, cancellationToken);
             if (response?.HttpStatusCode != HttpStatusCode.OK || string.IsNullOrWhiteSpace(response.MessageId))
             {
                 throw new InvalidOperationException("SNS did not confirm PaymentProcessedEvent publication.");
@@ -61,6 +61,27 @@ public sealed partial class SnsPaymentProcessedEventPublisher(
                 "SNS PaymentProcessedEvent publication failed. EventId={EventId}, CorrelationId={CorrelationId}, ErrorType={ErrorType}",
                 message.EventId, message.CorrelationId, error.GetType().Name);
             throw;
+        }
+    }
+
+    private async Task<PublishResponse> PublishWithinBudgetAsync(PublishRequest request, CancellationToken stoppingToken)
+    {
+        // One budget for the complete SDK call, including SDK retries and backoff.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(options.Value.SnsPublishTimeoutSeconds));
+        try
+        {
+            var response = await sns.PublishAsync(request, budget.Token).WaitAsync(budget.Token);
+            budget.Token.ThrowIfCancellationRequested();
+            return response;
+        }
+        catch (OperationCanceledException error)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            // The dispatcher deliberately skips retry scheduling on application shutdown.
+            throw new TimeoutException(budget.IsCancellationRequested
+                ? "SNS publication deadline exceeded."
+                : "SNS SDK cancelled publication before confirmation.", error);
         }
     }
 }

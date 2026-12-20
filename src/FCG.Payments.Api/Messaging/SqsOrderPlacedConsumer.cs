@@ -5,6 +5,8 @@ using FCG.Payments.Application.Messaging;
 using FCG.Payments.Application.Payments.ProcessPayment;
 using FCG.Payments.Domain.Payments;
 using Microsoft.Extensions.Options;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace FCG.Payments.Api.Messaging;
 
@@ -15,11 +17,11 @@ public sealed class SqsOrderPlacedConsumer(
     ILogger<SqsOrderPlacedConsumer> logger) : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private static readonly TimeSpan ReceiveFailureDelay = TimeSpan.FromSeconds(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var settings = options.Value;
+        var receiveFailureDelay = TimeSpan.FromSeconds(settings.SqsReceiveFailureDelaySeconds);
         while (!stoppingToken.IsCancellationRequested)
         {
             ReceiveMessageResponse response;
@@ -36,8 +38,8 @@ public sealed class SqsOrderPlacedConsumer(
             catch (Exception error) when (!stoppingToken.IsCancellationRequested)
             {
                 logger.LogError("SQS receive failed. ErrorType={ErrorType}, RetryDelay={RetryDelay}",
-                    error.GetType().Name, ReceiveFailureDelay);
-                await Task.Delay(ReceiveFailureDelay, stoppingToken);
+                    error.GetType().Name, receiveFailureDelay);
+                await Task.Delay(receiveFailureDelay, stoppingToken);
                 continue;
             }
 
@@ -86,8 +88,29 @@ public sealed class SqsOrderPlacedConsumer(
             }, token);
 
             logger.LogInformation(
-                "SQS OrderPlacedEvent deleted. EventId={EventId}, CorrelationId={CorrelationId}, OrderId={OrderId}, PaymentId={PaymentId}, Outcome={Outcome}, Status={Status}",
-                order.EventId, order.CorrelationId, order.OrderId, paymentId, result.Outcome, payment.CurrentStatus);
+                "SQS OrderPlacedEvent deleted. EventId={EventId}, CorrelationId={CorrelationId}, OrderId={OrderId}, PaymentId={PaymentId}, Outcome={Outcome}",
+                order.EventId, order.CorrelationId, order.OrderId, paymentId, result.Outcome);
+        }
+        catch (Exception error) when (stage == "Deserialize" &&
+            error is JsonException or InvalidOrderPlacedEventException)
+        {
+            // Leave invalid deliveries on the queue for the SQS redrive policy.
+            logger.LogWarning(
+                "Invalid SQS OrderPlacedEvent retained. MessageId={MessageId}, EventId={EventId}, ErrorType={ErrorType}",
+                delivery.MessageId, order?.EventId, error.GetType().Name);
+        }
+        catch (DbUpdateException error) when (error.InnerException is PostgresException
+            {
+                SqlState: PostgresErrorCodes.UniqueViolation,
+                ConstraintName: "UX_Payments_OrderId" or "UX_InboxMessages_ConsumerName_EventId"
+                    or "UX_PaymentAttempts_PaymentId_AttemptNumber" or "UX_OutboxMessages_PaymentId"
+                    or "UX_OutboxMessages_EventId"
+            } conflict)
+        {
+            // A constraint conflict alone cannot confirm the financial outcome.
+            logger.LogWarning(
+                "SQS delivery retained after unique constraint conflict. EventId={EventId}, OrderId={OrderId}, SqlState={SqlState}, Constraint={Constraint}",
+                order?.EventId, order?.OrderId, conflict.SqlState, conflict.ConstraintName);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {

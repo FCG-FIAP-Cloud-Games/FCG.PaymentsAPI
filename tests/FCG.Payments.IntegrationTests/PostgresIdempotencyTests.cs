@@ -69,7 +69,9 @@ public sealed class PostgresIdempotencyTests(ITestOutputHelper output) : IAsyncL
         services.AddLogging();
         services.AddPaymentsApplication();
         services.AddPaymentsInfrastructure(config);
-        services.AddDbContext<PaymentsDbContext>(o => o.AddInterceptors(barrier));
+        // Use a single explicit options registration so every scope includes the save barrier.
+        services.AddScoped(_ => new DbContextOptionsBuilder<PaymentsDbContext>()
+            .UseNpgsql(connection.ConnectionString).AddInterceptors(barrier).Options);
         services.AddPaymentsMessaging(config);
         services.AddSingleton<IAmazonSQS>(sqs);
         services.AddSingleton<IAmazonSimpleNotificationService>(sns);
@@ -171,6 +173,29 @@ public sealed class PostgresIdempotencyTests(ITestOutputHelper output) : IAsyncL
         Assert.Equal(OrderPlacedProcessingOutcome.DuplicateOrder, other.Outcome);
         Assert.Equal(first.PaymentId, other.PaymentId);
         await DecideAsync(other.PaymentId!.Value);
+        await CheckAsync(2);
+    }
+
+    [PostgresFact]
+    public async Task SqsLeavesLosingInsertUnacknowledgedAndRecoversOnRedelivery()
+    {
+        // Let another scope commit the same order after SQS read it but before its insert.
+        OrderPlacedProcessingResult? winner = null;
+        barrier.BeforeNextSave = async () =>
+        {
+            winner = await ReceiveAsync(order with { EventId = Guid.NewGuid() });
+        };
+        sqs.Bodies.Enqueue(JsonSerializer.Serialize(order));
+        sqs.Bodies.Enqueue(JsonSerializer.Serialize(order));
+        var worker = provider.GetServices<IHostedService>().OfType<SqsOrderPlacedConsumer>().Single();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await worker.StartAsync(timeout.Token);
+        await sqs.Waiting.Task.WaitAsync(timeout.Token);
+        await worker.StopAsync(timeout.Token);
+        Assert.Equal(OrderPlacedProcessingOutcome.Created, winner?.Outcome);
+        Assert.Equal("UX_Payments_OrderId", barrier.Conflict);
+        Assert.Equal("receipt-2", Assert.Single(sqs.Deletes).ReceiptHandle);
+        Assert.Equal(1, sqs.SuccessfulDeletes);
         await CheckAsync(2);
     }
 
@@ -296,10 +321,25 @@ public sealed class PostgresIdempotencyTests(ITestOutputHelper output) : IAsyncL
         private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int remaining;
         public void Arm() => remaining = 2;
+        public Func<Task>? BeforeNextSave { get; set; }
+        public string? Conflict { get; private set; }
+
+        public override Task SaveChangesFailedAsync(DbContextErrorEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (eventData.Exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } pg)
+                Conflict = pg.ConstraintName;
+            return Task.CompletedTask;
+        }
 
         public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
+            if (BeforeNextSave is { } save)
+            {
+                BeforeNextSave = null;
+                await save();
+            }
             if (Volatile.Read(ref remaining) > 0)
             {
                 if (Interlocked.Decrement(ref remaining) == 0) ready.TrySetResult();

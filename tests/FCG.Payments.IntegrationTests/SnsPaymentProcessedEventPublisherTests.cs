@@ -52,7 +52,7 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
         await Publisher().PublishAsync(message, source.Token);
 
         var request = Assert.Single(sns.Requests);
-        Assert.Equal(source.Token, sns.Token);
+        Assert.True(sns.Token.CanBeCanceled);
         Assert.Equal(Topic, request.TopicArn);
         Assert.Null(request.MessageStructure);
         Assert.Null(request.MessageGroupId);
@@ -125,6 +125,37 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
             : null;
         await Assert.ThrowsAsync<InvalidOperationException>(() => Publisher().PublishAsync(payment));
         Assert.Single(sns.Requests);
+    }
+
+    [Fact]
+    public async Task ShutdownCancelsInFlightPublishWithoutReportingTimeout()
+    {
+        using var shutdown = new CancellationTokenSource();
+        sns.FirstResponse = new TaskCompletionSource<PublishResponse>().Task;
+        var publication = Publisher().PublishAsync(payment, shutdown.Token);
+        await sns.FirstRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        shutdown.Cancel();
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publication);
+        Assert.Equal(shutdown.Token, error.CancellationToken);
+        Assert.True(sns.Token.IsCancellationRequested);
+        Assert.Single(sns.Requests);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(91)]
+    [InlineData(120)]
+    public void RejectsTimeoutOutsideLeaseBudget(int seconds)
+    {
+        var config = Configuration(false, true);
+        config["AWS:Messaging:SnsPublishTimeoutSeconds"] = seconds.ToString();
+        var services = new ServiceCollection();
+        services.AddPaymentsMessaging(config);
+        using var provider = services.BuildServiceProvider();
+        var error = Assert.Throws<OptionsValidationException>(() =>
+            provider.GetRequiredService<IStartupValidator>().Validate());
+        Assert.Contains("SnsPublishTimeoutSeconds", error.Message);
     }
 
     [Fact]
@@ -225,12 +256,16 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
     [InlineData("success")]
     [InlineData("unavailable")]
     [InlineData("unconfirmed")]
+    [InlineData("timeout")]
+    [InlineData("sdk-cancelled")]
+    [InlineData("prolonged")]
     public async Task DispatcherOnlyMarksConfirmedEventsAndRetriesWithOriginalIds(string scenario)
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
         var clock = new TestClock(payment.OccurredAt);
         var config = Configuration(false, true);
+        config["AWS:Messaging:SnsPublishTimeoutSeconds"] = "1";
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddPaymentsInfrastructure(config);
@@ -244,12 +279,34 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
         await SeedAsync(db);
         var dispatcher = scope.ServiceProvider.GetRequiredService<PaymentOutboxDispatcher>();
         var confirmed = sns.Response;
+        if (scenario == "timeout") sns.FirstResponse = new TaskCompletionSource<PublishResponse>().Task;
+        if (scenario == "sdk-cancelled") sns.Failure = new TaskCanceledException();
+        if (scenario == "prolonged")
+        {
+            sns.Failure = new AmazonSimpleNotificationServiceException("Unavailable");
+            var delays = new[] { 1, 2, 4, 8, 16, 32, 60, 60 };
+            for (var i = 0; i < delays.Length; i++)
+            {
+                Assert.Equal(0, await dispatcher.DispatchPendingAsync());
+                var row = await db.OutboxMessages.AsNoTracking().SingleAsync();
+                Assert.Null(row.PublishedAt);
+                Assert.Null(row.LeaseId);
+                Assert.Equal(payment.EventId, row.EventId);
+                Assert.Equal(i + 1, row.Attempts);
+                Assert.Equal(clock.Now.UtcDateTime.AddSeconds(delays[i]), row.NextAttemptAt);
+                Assert.Equal(0, await dispatcher.DispatchPendingAsync());
+                Assert.Equal(i + 1, sns.Requests.Count);
+                clock.Now = clock.Now.AddSeconds(delays[i]);
+            }
+            sns.Failure = null;
+        }
         if (scenario == "unavailable") sns.Failure = new AmazonSimpleNotificationServiceException("Unavailable");
         if (scenario == "unconfirmed") sns.Response = new PublishResponse { HttpStatusCode = HttpStatusCode.OK };
 
-        if (scenario != "success")
+        if (scenario is not ("success" or "prolonged"))
         {
-            Assert.Equal(0, await dispatcher.DispatchPendingAsync());
+            Assert.Equal(0, await dispatcher.DispatchPendingAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+            if (scenario == "timeout") Assert.True(sns.Token.IsCancellationRequested);
             var pending = await db.OutboxMessages.AsNoTracking().SingleAsync();
             Assert.Null(pending.PublishedAt);
             Assert.Equal(1, pending.Attempts);
@@ -269,7 +326,7 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
         Assert.Equal(clock.Now, published.PublishedAt);
         Assert.Null(published.LeaseId);
         Assert.Null(published.LeaseExpiresAt);
-        Assert.Equal(scenario == "success" ? 1 : 2, published.Attempts);
+        Assert.Equal(scenario switch { "success" => 1, "prolonged" => 9, _ => 2 }, published.Attempts);
         Assert.Equal(published.Attempts, sns.Requests.Count);
         Assert.All(sns.Requests, request =>
         {

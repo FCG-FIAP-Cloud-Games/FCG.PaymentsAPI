@@ -151,6 +151,18 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TemporaryReceiveFailureWaitsThenResumesConsumption()
+    {
+        sqs.FailFirstReceive = true;
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        await RunAsync(JsonSerializer.Serialize(order));
+        Assert.True(elapsed.Elapsed >= TimeSpan.FromMilliseconds(950));
+        Assert.Equal(3, sqs.Receives.Count);
+        Assert.Equal("receipt-2", Assert.Single(sqs.Deletes).ReceiptHandle);
+        await AssertSingleDecisionAsync();
+    }
+
+    [Fact]
     public async Task StopCancelsLongPoll()
     {
         await RunAsync();
@@ -192,6 +204,7 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
             ["AWS:Messaging:OrderPlacedConsumerEnabled"] = consumer.ToString(),
             ["AWS:Messaging:OrderPlacedQueueUrl"] = QueueUrl,
             ["AWS:Messaging:WaitTimeSeconds"] = "12",
+            ["AWS:Messaging:SqsReceiveFailureDelaySeconds"] = "1",
             ["AWS:Messaging:VisibilityTimeoutSeconds"] = "90"
         }).Build();
 
@@ -225,6 +238,7 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
         public List<string> StatusAtDelete { get; } = [];
         public Func<string> ReadStatus { get; set; } = null!;
         public bool FailFirstDelete { get; set; }
+        public bool FailFirstReceive { get; set; }
         public int SuccessfulDeletes { get; private set; }
         public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public CancellationToken PollToken { get; private set; }
@@ -233,6 +247,7 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
             ReceiveMessageRequest request, CancellationToken cancellationToken = default)
         {
             Receives.Add(request);
+            if (FailFirstReceive && Receives.Count == 1) throw new AmazonSQSException("Unavailable");
             if (Bodies.TryDequeue(out var body))
             {
                 return new ReceiveMessageResponse

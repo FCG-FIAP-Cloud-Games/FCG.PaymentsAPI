@@ -4,6 +4,7 @@ using FCG.Payments.Infrastructure.Messaging;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace FCG.Payments.UnitTests.Payments;
@@ -38,6 +39,7 @@ public sealed class PaymentOutboxDispatcherTests
             database,
             publisher,
             clock,
+            Options.Create(new PaymentOutboxOptions()),
             NullLogger<PaymentOutboxDispatcher>.Instance);
 
         Assert.Equal(0, await dispatcher.DispatchPendingAsync());
