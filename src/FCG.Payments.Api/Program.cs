@@ -15,6 +15,7 @@ builder.Services.AddSwaggerGen();
 builder.Services.AddPaymentsApplication();
 builder.Services.AddPaymentsInfrastructure(builder.Configuration);
 builder.Services.AddPaymentsMessaging(builder.Configuration);
+builder.Services.AddPaymentsAwsMessaging(builder.Configuration);
 
 var app = builder.Build();
 
