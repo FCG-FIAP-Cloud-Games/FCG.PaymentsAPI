@@ -21,6 +21,18 @@ public static class PaymentsAwsMessagingExtensions
         services.AddAWSService<IAmazonSQS>();
         services.AddAWSService<IAmazonSimpleNotificationService>();
 
+        if (messaging.GetValue<bool>(nameof(AwsMessagingOptions.OrderPlacedConsumerEnabled)))
+        {
+            services.AddOptions<AwsMessagingOptions>()
+                .Validate(o => Uri.TryCreate(o.OrderPlacedQueueUrl, UriKind.Absolute, out var uri)
+                    && uri.Scheme is "http" or "https", "OrderPlacedQueueUrl must be an absolute HTTP(S) URL.")
+                .Validate(o => o.WaitTimeSeconds is >= 1 and <= 20, "WaitTimeSeconds must be between 1 and 20.")
+                .Validate(o => o.VisibilityTimeoutSeconds is >= 1 and <= 43200,
+                    "VisibilityTimeoutSeconds must be between 1 and 43200.")
+                .ValidateOnStart();
+            services.AddHostedService<SqsOrderPlacedConsumer>();
+        }
+
         return services;
     }
 }
