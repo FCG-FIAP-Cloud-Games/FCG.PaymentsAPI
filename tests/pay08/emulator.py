@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import uuid
+from datetime import datetime
 
 import boto3
 from botocore.config import Config
@@ -111,6 +112,13 @@ def verify():
     keys = set("eventId correlationId occurredAt version paymentId orderId userId gameId amount currency status".split())
     check(len(results) == 2 and all(set(r) == keys for r in results), "Expected two raw camelCase results")
     check(all(type(r["amount"]) in (float, int) for r in results), "Expected numeric amounts")
+    for result in results:
+        check(type(result["version"]) is int and result["version"] == 1, "Expected integer version 1")
+        for field in ("eventId", "correlationId", "paymentId", "orderId", "gameId", "userId"):
+            check(uuid.UUID(result[field]).int != 0, f"Expected nonempty UUID for {field}")
+        timestamp = result["occurredAt"]
+        check("T" in timestamp and datetime.fromisoformat(timestamp.replace("Z", "+00:00")).tzinfo is not None,
+              "Expected ISO 8601 timestamp with offset")
     check(len(invalid) == 1 and invalid[0]["price"] == 0, "Expected one invalid raw event in DLQ")
     return {"results": results, "invalid": invalid[0], "queues": stats}
 

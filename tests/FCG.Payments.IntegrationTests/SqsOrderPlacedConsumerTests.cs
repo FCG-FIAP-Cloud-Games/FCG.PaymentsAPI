@@ -54,13 +54,26 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
         await connection.DisposeAsync();
     }
 
+    private const string RawOrder = """
+        {
+          "eventId": "11111111-1111-4111-8111-111111111111",
+          "correlationId": "22222222-2222-4222-8222-222222222222",
+          "occurredAt": "2026-10-18T15:30:00.123-03:00",
+          "version": 1,
+          "orderId": "33333333-3333-4333-8333-333333333333",
+          "userId": "44444444-4444-4444-8444-444444444444",
+          "gameId": "55555555-5555-4555-8555-555555555555",
+          "price": 100.0001,
+          "currency": "BRL"
+        }
+        """;
+
     [Theory]
-    [InlineData(50, false, "Approved")]
-    [InlineData(150, true, "Rejected")]
-    public async Task DeletesOnlyAfterDecisionAndOutbox(int price, bool camelCase, string status)
+    [InlineData(false, "Approved")]
+    [InlineData(true, "Rejected")]
+    public async Task DeletesOnlyAfterDecisionAndOutbox(bool camelCase, string status)
     {
-        var json = JsonSerializer.Serialize(order with { Price = price },
-            new JsonSerializerOptions { PropertyNamingPolicy = camelCase ? JsonNamingPolicy.CamelCase : null });
+        var json = camelCase ? RawOrder : JsonSerializer.Serialize(order);
         await RunAsync(json);
 
         var request = sqs.Receives.First();
@@ -73,8 +86,40 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
         Assert.Equal("receipt-1", delete.ReceiptHandle);
         Assert.Equal(status, Assert.Single(sqs.StatusAtDelete));
         await using var db = OpenDb();
-        Assert.Equal(status, (await db.Payments.SingleAsync()).Status.ToString());
-        Assert.Equal("Payments.OrderPlacedConsumer", (await db.InboxMessages.SingleAsync()).ConsumerName);
+        var payment = await db.Payments.SingleAsync();
+        var inbox = await db.InboxMessages.SingleAsync();
+        Assert.Equal(status, payment.Status.ToString());
+        Assert.Equal("Payments.OrderPlacedConsumer", inbox.ConsumerName);
+        if (camelCase)
+        {
+            using var document = JsonDocument.Parse(RawOrder);
+            var input = document.RootElement;
+            Assert.Equal(input.GetProperty("eventId").GetGuid(), inbox.EventId);
+            Assert.Equal(input.GetProperty("correlationId").GetGuid(), payment.CorrelationId);
+            Assert.Equal(input.GetProperty("orderId").GetGuid(), payment.OrderId);
+            Assert.Equal(input.GetProperty("userId").GetGuid(), payment.UserId);
+            Assert.Equal(input.GetProperty("gameId").GetGuid(), payment.GameId);
+            Assert.Equal(input.GetProperty("price").GetDecimal(), payment.Amount);
+            Assert.Equal(input.GetProperty("currency").GetString(), payment.Currency);
+        }
+    }
+
+    [Theory]
+    [InlineData("eventId", "\"00000000-0000-0000-0000-000000000000\"")]
+    [InlineData("correlationId", "\"00000000-0000-0000-0000-000000000000\"")]
+    [InlineData("version", "0")]
+    [InlineData("occurredAt", "\"18/10/2026 15:30\"")]
+    [InlineData("price", "true")]
+    public async Task InvalidOrderFieldPreventsPersistenceAndDelete(string field, string value)
+    {
+        var input = System.Text.Json.Nodes.JsonNode.Parse(RawOrder)!.AsObject();
+        input[field] = System.Text.Json.Nodes.JsonNode.Parse(value);
+        await RunAsync(input.ToJsonString());
+        Assert.Empty(sqs.Deletes);
+        await using var db = OpenDb();
+        Assert.False(await db.InboxMessages.AnyAsync());
+        Assert.False(await db.Payments.AnyAsync());
+        Assert.False(await db.OutboxMessages.AnyAsync());
     }
 
     [Theory]
@@ -154,9 +199,8 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
     public async Task TemporaryReceiveFailureWaitsThenResumesConsumption()
     {
         sqs.FailFirstReceive = true;
-        var elapsed = System.Diagnostics.Stopwatch.StartNew();
         await RunAsync(JsonSerializer.Serialize(order));
-        Assert.True(elapsed.Elapsed >= TimeSpan.FromMilliseconds(950));
+        Assert.True(sqs.RetryDelay >= TimeSpan.FromMilliseconds(950));
         Assert.Equal(3, sqs.Receives.Count);
         Assert.Equal("receipt-2", Assert.Single(sqs.Deletes).ReceiptHandle);
         await AssertSingleDecisionAsync();
@@ -239,6 +283,8 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
         public Func<string> ReadStatus { get; set; } = null!;
         public bool FailFirstDelete { get; set; }
         public bool FailFirstReceive { get; set; }
+        private readonly System.Diagnostics.Stopwatch retryClock = new();
+        public TimeSpan RetryDelay { get; private set; }
         public int SuccessfulDeletes { get; private set; }
         public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public CancellationToken PollToken { get; private set; }
@@ -247,7 +293,12 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
             ReceiveMessageRequest request, CancellationToken cancellationToken = default)
         {
             Receives.Add(request);
-            if (FailFirstReceive && Receives.Count == 1) throw new AmazonSQSException("Unavailable");
+            if (FailFirstReceive && Receives.Count == 1)
+            {
+                retryClock.Start();
+                throw new AmazonSQSException("Unavailable");
+            }
+            if (FailFirstReceive && Receives.Count == 2) RetryDelay = retryClock.Elapsed;
             if (Bodies.TryDequeue(out var body))
             {
                 return new ReceiveMessageResponse

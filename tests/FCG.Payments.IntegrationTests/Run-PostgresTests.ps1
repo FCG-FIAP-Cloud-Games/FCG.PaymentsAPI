@@ -20,8 +20,25 @@ try {
         if ((Get-Date) -gt $deadline) { throw 'PostgreSQL readiness timeout.' }
     } until ($LASTEXITCODE -eq 0)
     docker @docker exec $container psql -U pay06 -d pay06 -Atc 'select version()'
-    dotnet test "$PSScriptRoot/../../FCG.Payments.sln" --no-build -m:1 --logger 'console;verbosity=detailed'
+    if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL query failed.' }
+    $results = Join-Path "$PSScriptRoot/TestResults" ([guid]::NewGuid().ToString('N'))
+    dotnet test "$PSScriptRoot/../../FCG.Payments.sln" --no-build -m:1 --logger 'console;verbosity=detailed' --logger trx --results-directory $results
     if ($LASTEXITCODE -ne 0) { throw 'Payments tests failed.' }
+
+    # A successful VSTest exit alone does not detect skipped or undiscovered cases.
+    $cases = @(foreach ($file in Get-ChildItem -LiteralPath $results -Filter '*.trx') {
+        $report = [xml](Get-Content -LiteralPath $file.FullName -Raw)
+        $report.TestRun.Results.UnitTestResult
+    })
+    $incomplete = @($cases | Where-Object { $_.outcome -ne 'Passed' })
+    if ($incomplete.Count) { throw "Tests not passed: $($incomplete.testName -join ', ')" }
+    if (!($cases.testName -like 'FCG.Payments.UnitTests.*')) { throw 'Missing unit tests.' }
+    $postgres = @($cases.testName -like 'FCG.Payments.IntegrationTests.PostgresIdempotencyTests.*' | Sort-Object -Unique)
+    $expected = @(Select-String -LiteralPath "$PSScriptRoot/PostgresIdempotencyTests.cs" -Pattern '^\s*\[PostgresFact\]')
+    if (!$expected.Count -or $postgres.Count -ne $expected.Count) {
+        throw "PostgreSQL coverage mismatch: passed $($postgres.Count), expected $($expected.Count)."
+    }
+    Write-Host "Passed $($cases.Count) tests including $($postgres.Count) PostgreSQL. TRX: $results"
 }
 finally {
     $env:POSTGRES_PASSWORD = $oldPassword

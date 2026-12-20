@@ -63,7 +63,8 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
         Assert.Equal(message.EventId, body.GetProperty("eventId").GetGuid());
         Assert.Equal(message.CorrelationId, body.GetProperty("correlationId").GetGuid());
         Assert.Equal(message.OccurredAt, body.GetProperty("occurredAt").GetDateTimeOffset());
-        Assert.Equal(message.Version, body.GetProperty("version").GetInt32());
+        Assert.Matches(@"T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$", body.GetProperty("occurredAt").GetString());
+        Assert.Equal(1, body.GetProperty("version").GetInt32());
         Assert.Equal(message.PaymentId, body.GetProperty("paymentId").GetGuid());
         Assert.Equal(message.OrderId, body.GetProperty("orderId").GetGuid());
         Assert.Equal(message.UserId, body.GetProperty("userId").GetGuid());

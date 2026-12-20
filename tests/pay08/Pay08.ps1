@@ -103,7 +103,7 @@ function Test-LabFlow {
         }
         Write-Host "$expected Input=$($event.eventId) Output=$($row[0].id) Correlation=$($event.correlationId) Attempts=$($row[0].tries) PublishedAt=$($row[0].sent)"
     }
-    Write-Host "PASS raw camelCase, 2 payments, 2 attempts, 2 Inbox, 2 Outbox, duplicate recovered, DLQ=$($invalid.eventId) after 5 receives"
+    return "PASS raw camelCase, 2 payments, 2 attempts, 2 Inbox, 2 Outbox, duplicate recovered, DLQ=$($invalid.eventId) after 5 receives"
 }
 if ($Action -in 'Start','Verify') {
     Write-Host "Project=$Project"
@@ -111,13 +111,14 @@ if ($Action -in 'Start','Verify') {
     try {
         Start-Lab
         if ($Action -eq 'Start') { Write-Host "Ready: $Project" }
-        if ($Action -eq 'Verify') { Test-LabFlow } else { $keep = $true }
+        if ($Action -eq 'Verify') { $summary = Test-LabFlow } else { $keep = $true }
     } catch {
         Invoke-LabCompose logs --tail 18 api
         throw
     } finally {
-        if (!$keep) { Invoke-LabCompose down }
+        if (!$keep) { Invoke-LabCompose down --volumes }
     }
+    if ($Action -eq 'Verify') { Write-Host $summary }
 } else {
     Confirm-Lab
     switch ($Action) {
@@ -126,6 +127,6 @@ if ($Action -in 'Start','Verify') {
             Invoke-Emulator inspect | ConvertTo-Json -Depth 8
             Get-LabData | ConvertTo-Json -Depth 8
         }
-        Stop { Invoke-LabCompose down }
+        Stop { Invoke-LabCompose down --volumes }
     }
 }
