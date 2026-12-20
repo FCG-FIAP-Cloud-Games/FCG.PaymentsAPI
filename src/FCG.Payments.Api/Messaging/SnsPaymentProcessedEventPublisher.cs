@@ -18,6 +18,9 @@ public sealed partial class SnsPaymentProcessedEventPublisher(
     [GeneratedRegex(@"\Aarn:aws(?:-[a-z0-9]+)*:sns:[a-z]{2,}(?:-[a-z0-9]+)+-[0-9]+:[0-9]{12}:(?=.{1,256}\z)[a-zA-Z0-9_-]+(?:\.fifo)?\z")]
     private static partial Regex TopicArnPattern();
 
+    internal static bool IsValidTopicArn(string? arn) =>
+        !string.IsNullOrWhiteSpace(arn) && TopicArnPattern().IsMatch(arn);
+
     public async Task PublishAsync(PaymentProcessedEvent message, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(message);
@@ -26,7 +29,7 @@ public sealed partial class SnsPaymentProcessedEventPublisher(
         try
         {
             var topicArn = options.Value.PaymentProcessedTopicArn;
-            if (string.IsNullOrWhiteSpace(topicArn) || !TopicArnPattern().IsMatch(topicArn))
+            if (!IsValidTopicArn(topicArn))
             {
                 throw new InvalidOperationException("AWS:Messaging:PaymentProcessedTopicArn must be an SNS topic ARN.");
             }

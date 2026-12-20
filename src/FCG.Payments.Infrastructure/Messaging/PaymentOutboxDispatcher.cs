@@ -1,4 +1,3 @@
-using System.Text.Json;
 using FCG.Payments.Application.Messaging;
 using FCG.Payments.Infrastructure.Data.EF.Context;
 using Microsoft.EntityFrameworkCore;
@@ -12,10 +11,8 @@ public sealed class PaymentOutboxDispatcher(
     TimeProvider timeProvider,
     ILogger<PaymentOutboxDispatcher> logger)
 {
-    private const string PaymentProcessedExchange = "PaymentProcessedEvent";
     private const int BatchSize = 20;
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(2);
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     public async Task<int> DispatchPendingAsync(CancellationToken cancellationToken = default)
     {
@@ -76,15 +73,11 @@ public sealed class PaymentOutboxDispatcher(
             }
 
             logger.LogInformation(
-                "Publishing PaymentProcessedEvent to RabbitMQ exchange {Exchange}. EventId={EventId}, CorrelationId={CorrelationId}, PaymentId={PaymentId}, OrderId={OrderId}, Status={Status}, Attempt={Attempt}, Payload={Payload}",
-                PaymentProcessedExchange,
+                "Publishing PaymentProcessedEvent. Publisher={Publisher}, EventId={EventId}, CorrelationId={CorrelationId}, Attempt={Attempt}",
+                publisher.GetType().Name,
                 paymentEvent.EventId,
                 paymentEvent.CorrelationId,
-                paymentEvent.PaymentId,
-                paymentEvent.OrderId,
-                paymentEvent.Status,
-                outboxMessage.Attempts,
-                JsonSerializer.Serialize(paymentEvent, JsonOptions));
+                outboxMessage.Attempts);
 
             try
             {
@@ -101,12 +94,10 @@ public sealed class PaymentOutboxDispatcher(
                 {
                     dispatchedCount++;
                     logger.LogInformation(
-                        "Published PaymentProcessedEvent. EventId={EventId}, CorrelationId={CorrelationId}, PaymentId={PaymentId}, OrderId={OrderId}, Status={Status}, Attempt={Attempt}",
+                        "Published PaymentProcessedEvent. Publisher={Publisher}, EventId={EventId}, CorrelationId={CorrelationId}, Attempt={Attempt}",
+                        publisher.GetType().Name,
                         paymentEvent.EventId,
                         paymentEvent.CorrelationId,
-                        paymentEvent.PaymentId,
-                        paymentEvent.OrderId,
-                        paymentEvent.Status,
                         outboxMessage.Attempts);
                 }
             }
@@ -114,14 +105,11 @@ public sealed class PaymentOutboxDispatcher(
             {
                 await ScheduleRetryAsync(outboxMessage, leaseId, cancellationToken);
                 logger.LogWarning(
-                    exception,
-                    "PaymentProcessedEvent publication failed to RabbitMQ exchange {Exchange}. EventId={EventId}, CorrelationId={CorrelationId}, PaymentId={PaymentId}, OrderId={OrderId}, Status={Status}, Attempt={Attempt}",
-                    PaymentProcessedExchange,
+                    "PaymentProcessedEvent dispatch failed. Publisher={Publisher}, ErrorType={ErrorType}, EventId={EventId}, CorrelationId={CorrelationId}, Attempt={Attempt}",
+                    publisher.GetType().Name,
+                    exception.GetType().Name,
                     paymentEvent.EventId,
                     paymentEvent.CorrelationId,
-                    paymentEvent.PaymentId,
-                    paymentEvent.OrderId,
-                    paymentEvent.Status,
                     outboxMessage.Attempts);
             }
         }

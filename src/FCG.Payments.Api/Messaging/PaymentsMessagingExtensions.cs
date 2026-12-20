@@ -1,4 +1,5 @@
 using FCG.Payments.Application.Messaging;
+using FCG.Payments.Infrastructure.Messaging;
 using MassTransit;
 
 namespace FCG.Payments.Api.Messaging;
@@ -9,11 +10,42 @@ public static class PaymentsMessagingExtensions
         this IServiceCollection services,
         IConfiguration configuration)
     {
-        if (!configuration.GetValue("RabbitMq:Enabled", true))
+        var rabbitEnabled = configuration.GetValue("RabbitMq:Enabled", true);
+        var messaging = configuration.GetSection(AwsMessagingOptions.SectionName);
+        var aws = messaging.Get<AwsMessagingOptions>() ?? new AwsMessagingOptions();
+        if (rabbitEnabled && aws.Enabled)
+        {
+            throw new InvalidOperationException(
+                "RabbitMq:Enabled and AWS:Messaging:Enabled cannot both be true. Select one transport.");
+        }
+
+        if (aws.OrderPlacedConsumerEnabled && !aws.Enabled)
+        {
+            throw new InvalidOperationException(
+                "AWS:Messaging:OrderPlacedConsumerEnabled requires AWS:Messaging:Enabled=true.");
+        }
+
+        services.Configure<AwsMessagingOptions>(messaging);
+        if (rabbitEnabled)
+        {
+            services.AddPaymentsRabbitMq(configuration);
+        }
+        else if (aws.Enabled)
+        {
+            services.AddPaymentsAwsMessaging(configuration, aws.OrderPlacedConsumerEnabled);
+        }
+        else
         {
             return services;
         }
 
+        services.AddScoped<PaymentOutboxDispatcher>();
+        services.AddHostedService<PaymentOutboxBackgroundService>();
+        return services;
+    }
+
+    private static void AddPaymentsRabbitMq(this IServiceCollection services, IConfiguration configuration)
+    {
         var rabbitMq = configuration.GetSection("RabbitMq");
         var hostAddress = rabbitMq["Host"] ?? "rabbitmq://localhost";
         var username = rabbitMq["Username"] ?? "kalo";
@@ -55,8 +87,5 @@ public static class PaymentsMessagingExtensions
         });
 
         services.AddScoped<IPaymentProcessedEventPublisher, MassTransitPaymentProcessedEventPublisher>();
-        services.AddHostedService<PaymentOutboxBackgroundService>();
-
-        return services;
     }
 }

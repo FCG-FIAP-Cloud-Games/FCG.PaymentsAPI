@@ -160,23 +160,34 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(false, false)]
-    public void BothFlagsAreRequiredAndRabbitMqRemainsRegistered(bool aws, bool consumer)
+    public void DisabledConsumerIsNotRegisteredForEitherTransport(bool aws, bool consumer)
     {
         var config = Configuration(aws, consumer);
         var services = new ServiceCollection();
         services.AddPaymentsMessaging(config);
-        services.AddPaymentsAwsMessaging(config);
         Assert.DoesNotContain(services, d => d.ImplementationType == typeof(SqsOrderPlacedConsumer));
         Assert.Contains(services, d => d.ImplementationType == typeof(PaymentOutboxBackgroundService));
-        Assert.Contains(services, d => d.ImplementationType == typeof(MassTransitPaymentProcessedEventPublisher));
+        Assert.Equal(!aws, services.Any(d => d.ImplementationType == typeof(MassTransitPaymentProcessedEventPublisher)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConsumerRequiresAwsEvenWhenRabbitMqIsDisabled(bool rabbit)
+    {
+        var config = Configuration(false, true);
+        config["RabbitMq:Enabled"] = rabbit.ToString();
+        var error = Assert.Throws<InvalidOperationException>(() => new ServiceCollection().AddPaymentsMessaging(config));
+        Assert.Contains("OrderPlacedConsumerEnabled", error.Message);
     }
 
     private static IConfiguration Configuration(bool aws, bool consumer) =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
+            ["RabbitMq:Enabled"] = (!aws).ToString(),
+            ["AWS:Messaging:PaymentProcessedTopicArn"] = "arn:aws:sns:sa-east-1:000000000000:test-payments",
             ["AWS:Messaging:Enabled"] = aws.ToString(),
             ["AWS:Messaging:OrderPlacedConsumerEnabled"] = consumer.ToString(),
             ["AWS:Messaging:OrderPlacedQueueUrl"] = QueueUrl,
@@ -189,7 +200,7 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
         foreach (var body in bodies) sqs.Bodies.Enqueue(body);
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddPaymentsAwsMessaging(Configuration(true, true));
+        services.AddPaymentsMessaging(Configuration(true, true));
         services.AddSingleton<IAmazonSQS>(sqs);
         services.AddScoped(_ => OpenDb());
         services.AddScoped<IOrderPlacedEventProcessor, OrderPlacedEventProcessor>();

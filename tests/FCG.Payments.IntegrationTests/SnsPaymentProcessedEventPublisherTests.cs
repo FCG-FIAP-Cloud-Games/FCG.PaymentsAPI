@@ -6,8 +6,14 @@ using Amazon.SimpleNotificationService;
 using Amazon.SimpleNotificationService.Model;
 using FCG.Payments.Api.Messaging;
 using FCG.Payments.Application.Messaging;
+using FCG.Payments.Infrastructure;
+using FCG.Payments.Infrastructure.Data.EF.Context;
+using FCG.Payments.Infrastructure.Messaging;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -132,19 +138,152 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void OnlyRabbitMqIsBoundToOutbox(bool enabled)
+    public void SelectedTransportHasOnePublisherAndOneWorker(bool enabled)
     {
-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["AWS:Messaging:Enabled"] = enabled.ToString()
-        }).Build();
+        var config = Configuration(!enabled, enabled);
         var services = new ServiceCollection();
+        services.AddPaymentsInfrastructure(config);
         services.AddPaymentsMessaging(config);
-        services.AddPaymentsAwsMessaging(config);
         var registration = Assert.Single(services, d => d.ServiceType == typeof(IPaymentProcessedEventPublisher));
-        Assert.Equal(typeof(MassTransitPaymentProcessedEventPublisher), registration.ImplementationType);
-        Assert.Equal(enabled, services.Any(d => d.ServiceType == typeof(SnsPaymentProcessedEventPublisher)));
+        Assert.Equal(enabled ? typeof(SnsPaymentProcessedEventPublisher) :
+            typeof(MassTransitPaymentProcessedEventPublisher), registration.ImplementationType);
+        Assert.Single(services, d => d.ServiceType == typeof(PaymentOutboxDispatcher));
+        Assert.Single(services, d => d.ImplementationType == typeof(PaymentOutboxBackgroundService));
+        Assert.Equal(!enabled, services.Any(d => d.ServiceType == typeof(MassTransit.IBus)));
         Assert.DoesNotContain(services, d => d.ImplementationType == typeof(SqsOrderPlacedConsumer));
+    }
+
+    private static IConfiguration Configuration(bool rabbit, bool aws, string arn = Topic) =>
+        new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["RabbitMq:Enabled"] = rabbit.ToString(),
+            ["AWS:Messaging:Enabled"] = aws.ToString(),
+            ["AWS:Messaging:PaymentProcessedTopicArn"] = arn
+        }).Build();
+
+    [Fact]
+    public void BothTransportsFailBeforeWorkerRegistration()
+    {
+        var services = new ServiceCollection();
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            services.AddPaymentsMessaging(Configuration(true, true)));
+        Assert.Contains("RabbitMq:Enabled", error.Message);
+        Assert.Contains("AWS:Messaging:Enabled", error.Message);
+        Assert.DoesNotContain(services, d => d.ServiceType == typeof(IHostedService));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("arn:aws:sqs:sa-east-1:000000000000:orders")]
+    public async Task InvalidSnsArnPreventsHostStartup(string arn)
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddPaymentsMessaging(Configuration(false, true, arn));
+        builder.Services.AddSingleton<IAmazonSimpleNotificationService>(sns);
+        using var host = builder.Build();
+        var error = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync());
+        Assert.Contains("PaymentProcessedTopicArn", error.Message);
+        Assert.Empty(sns.Requests);
+    }
+
+    [Fact]
+    public async Task DisabledMessagingLeavesOutboxPending()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var config = Configuration(false, false, "");
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddPaymentsInfrastructure(config);
+        builder.Services.AddPaymentsMessaging(config);
+        builder.Services.AddScoped(_ => OpenDb(connection));
+        using var host = builder.Build();
+        await using var scope = host.Services.CreateAsyncScope();
+        var services = scope.ServiceProvider;
+        Assert.Null(services.GetService<IPaymentProcessedEventPublisher>());
+        Assert.Null(services.GetService<PaymentOutboxDispatcher>());
+        Assert.Empty(services.GetServices<IHostedService>().OfType<PaymentOutboxBackgroundService>());
+        var db = services.GetRequiredService<PaymentsDbContext>();
+        await SeedAsync(db);
+        await host.StartAsync();
+        await host.StopAsync();
+        var row = await db.OutboxMessages.AsNoTracking().SingleAsync();
+        Assert.Null(row.PublishedAt);
+        Assert.Equal(0, row.Attempts);
+    }
+
+    private static PaymentsDbContext OpenDb(SqliteConnection connection) =>
+        new(new DbContextOptionsBuilder<PaymentsDbContext>().UseSqlite(connection).Options);
+
+    private async Task SeedAsync(PaymentsDbContext db)
+    {
+        await db.Database.EnsureCreatedAsync();
+        db.OutboxMessages.Add(PaymentOutboxMessage.Create(payment));
+        await db.SaveChangesAsync();
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("unavailable")]
+    [InlineData("unconfirmed")]
+    public async Task DispatcherOnlyMarksConfirmedEventsAndRetriesWithOriginalIds(string scenario)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var clock = new TestClock(payment.OccurredAt);
+        var config = Configuration(false, true);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddPaymentsInfrastructure(config);
+        services.AddPaymentsMessaging(config);
+        services.AddSingleton<IAmazonSimpleNotificationService>(sns);
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddScoped(_ => OpenDb(connection));
+        await using var provider = services.BuildServiceProvider(validateScopes: true);
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PaymentsDbContext>();
+        await SeedAsync(db);
+        var dispatcher = scope.ServiceProvider.GetRequiredService<PaymentOutboxDispatcher>();
+        var confirmed = sns.Response;
+        if (scenario == "unavailable") sns.Failure = new AmazonSimpleNotificationServiceException("Unavailable");
+        if (scenario == "unconfirmed") sns.Response = new PublishResponse { HttpStatusCode = HttpStatusCode.OK };
+
+        if (scenario != "success")
+        {
+            Assert.Equal(0, await dispatcher.DispatchPendingAsync());
+            var pending = await db.OutboxMessages.AsNoTracking().SingleAsync();
+            Assert.Null(pending.PublishedAt);
+            Assert.Equal(1, pending.Attempts);
+            Assert.Null(pending.LeaseId);
+            Assert.Null(pending.LeaseExpiresAt);
+            Assert.Equal(clock.Now.UtcDateTime.AddSeconds(1), pending.NextAttemptAt);
+            sns.Failure = null;
+            sns.Response = confirmed;
+            Assert.Equal(0, await dispatcher.DispatchPendingAsync());
+            Assert.Single(sns.Requests);
+            clock.Now = clock.Now.AddSeconds(1);
+        }
+
+        Assert.Equal(1, await dispatcher.DispatchPendingAsync());
+        Assert.Equal(0, await dispatcher.DispatchPendingAsync());
+        var published = await db.OutboxMessages.AsNoTracking().SingleAsync();
+        Assert.Equal(clock.Now, published.PublishedAt);
+        Assert.Null(published.LeaseId);
+        Assert.Null(published.LeaseExpiresAt);
+        Assert.Equal(scenario == "success" ? 1 : 2, published.Attempts);
+        Assert.Equal(published.Attempts, sns.Requests.Count);
+        Assert.All(sns.Requests, request =>
+        {
+            Assert.Equal(Topic, request.TopicArn);
+            using var json = JsonDocument.Parse(request.Message);
+            Assert.Equal(payment.EventId, json.RootElement.GetProperty("eventId").GetGuid());
+            Assert.Equal(payment.CorrelationId, json.RootElement.GetProperty("correlationId").GetGuid());
+        });
+    }
+
+    private sealed class TestClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     private sealed class FakeSns() : AmazonSimpleNotificationServiceClient(

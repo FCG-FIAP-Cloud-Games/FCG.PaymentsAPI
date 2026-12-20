@@ -25,7 +25,7 @@ public sealed class PaymentOutboxBackgroundService(
             }
             catch (Exception exception)
             {
-                logger.LogError(exception, "Payment outbox polling failed.");
+                logger.LogError("Payment outbox polling failed. ErrorType={ErrorType}", exception.GetType().Name);
             }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken));

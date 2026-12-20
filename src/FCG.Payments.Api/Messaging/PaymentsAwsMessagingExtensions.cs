@@ -1,40 +1,34 @@
 using Amazon.SimpleNotificationService;
 using Amazon.SQS;
+using FCG.Payments.Application.Messaging;
 
 namespace FCG.Payments.Api.Messaging;
 
-public static class PaymentsAwsMessagingExtensions
+internal static class PaymentsAwsMessagingExtensions
 {
-    public static IServiceCollection AddPaymentsAwsMessaging(
+    internal static void AddPaymentsAwsMessaging(
         this IServiceCollection services,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        bool consumerEnabled)
     {
-        var messaging = configuration.GetSection(AwsMessagingOptions.SectionName);
-        services.Configure<AwsMessagingOptions>(messaging);
-
-        if (!messaging.GetValue<bool>(nameof(AwsMessagingOptions.Enabled)))
-        {
-            return services;
-        }
-
+        services.AddOptions<AwsMessagingOptions>()
+            .Validate(o => SnsPaymentProcessedEventPublisher.IsValidTopicArn(o.PaymentProcessedTopicArn),
+                "AWS:Messaging:PaymentProcessedTopicArn must be an SNS topic ARN.")
+            .ValidateOnStart();
         services.AddDefaultAWSOptions(configuration.GetAWSOptions());
         services.AddAWSService<IAmazonSQS>();
         services.AddAWSService<IAmazonSimpleNotificationService>();
-        // PAY-05 will select the Outbox transport. Keep the existing interface binding for now.
-        services.AddScoped<SnsPaymentProcessedEventPublisher>();
+        services.AddScoped<IPaymentProcessedEventPublisher, SnsPaymentProcessedEventPublisher>();
 
-        if (messaging.GetValue<bool>(nameof(AwsMessagingOptions.OrderPlacedConsumerEnabled)))
+        if (consumerEnabled)
         {
             services.AddOptions<AwsMessagingOptions>()
                 .Validate(o => Uri.TryCreate(o.OrderPlacedQueueUrl, UriKind.Absolute, out var uri)
                     && uri.Scheme is "http" or "https", "OrderPlacedQueueUrl must be an absolute HTTP(S) URL.")
                 .Validate(o => o.WaitTimeSeconds is >= 1 and <= 20, "WaitTimeSeconds must be between 1 and 20.")
                 .Validate(o => o.VisibilityTimeoutSeconds is >= 1 and <= 43200,
-                    "VisibilityTimeoutSeconds must be between 1 and 43200.")
-                .ValidateOnStart();
+                    "VisibilityTimeoutSeconds must be between 1 and 43200.");
             services.AddHostedService<SqsOrderPlacedConsumer>();
         }
-
-        return services;
     }
 }
