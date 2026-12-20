@@ -20,6 +20,8 @@ public static class PaymentsAwsMessagingExtensions
         services.AddDefaultAWSOptions(configuration.GetAWSOptions());
         services.AddAWSService<IAmazonSQS>();
         services.AddAWSService<IAmazonSimpleNotificationService>();
+        // PAY-05 will select the Outbox transport. Keep the existing interface binding for now.
+        services.AddScoped<SnsPaymentProcessedEventPublisher>();
 
         if (messaging.GetValue<bool>(nameof(AwsMessagingOptions.OrderPlacedConsumerEnabled)))
         {
