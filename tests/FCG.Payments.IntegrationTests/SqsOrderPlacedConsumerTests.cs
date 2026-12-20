@@ -217,7 +217,7 @@ public sealed class SqsOrderPlacedConsumerTests : IAsyncLifetime
         Assert.True(worker.ExecuteTask!.IsCompleted);
     }
 
-    private sealed class FakeSqs() : AmazonSQSClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1)
+    internal sealed class FakeSqs() : AmazonSQSClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1)
     {
         public Queue<string> Bodies { get; } = new();
         public List<ReceiveMessageRequest> Receives { get; } = [];

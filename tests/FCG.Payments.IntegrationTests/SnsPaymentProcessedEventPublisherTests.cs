@@ -280,18 +280,20 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
         });
     }
 
-    private sealed class TestClock(DateTimeOffset now) : TimeProvider
+    internal sealed class TestClock(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = now;
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private sealed class FakeSns() : AmazonSimpleNotificationServiceClient(
+    internal sealed class FakeSns() : AmazonSimpleNotificationServiceClient(
         new AnonymousAWSCredentials(), RegionEndpoint.SAEast1)
     {
         public List<PublishRequest> Requests { get; } = [];
         public CancellationToken Token { get; private set; }
         public Exception? Failure { get; set; }
+        public Task<PublishResponse>? FirstResponse { get; set; }
+        public TaskCompletionSource FirstRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public PublishResponse? Response { get; set; } = new()
         {
             HttpStatusCode = HttpStatusCode.OK, MessageId = "message-id"
@@ -302,6 +304,8 @@ public sealed class SnsPaymentProcessedEventPublisherTests : IDisposable
         {
             Requests.Add(request);
             Token = cancellationToken;
+            FirstRequest.TrySetResult();
+            if (Requests.Count == 1 && FirstResponse is not null) return FirstResponse;
             return Failure is null ? Task.FromResult(Response!) : Task.FromException<PublishResponse>(Failure);
         }
     }
