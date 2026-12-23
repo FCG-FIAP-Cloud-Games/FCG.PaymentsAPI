@@ -29,7 +29,6 @@ public static class DependencyInjection
         services.AddScoped<IPaymentListingService, PaymentListingService>();
         services.AddScoped<IOrderPlacedEventProcessor, OrderPlacedEventProcessor>();
         services.AddScoped<IPaymentProcessedEventOutbox, PaymentProcessedEventOutbox>();
-        services.AddScoped<PaymentOutboxDispatcher>();
         var configuredApprovalLimit = configuration["PaymentSimulation:ApprovalLimit"];
         var approvalLimit = string.IsNullOrWhiteSpace(configuredApprovalLimit)
             ? 100m

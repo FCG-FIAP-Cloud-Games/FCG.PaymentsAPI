@@ -1,0 +1,74 @@
+# Standalone test project. No shared network, host ports, profiles or AWS files.
+x-local-aws: &local-aws
+  AWS_ACCESS_KEY_ID: testing
+  AWS_SECRET_ACCESS_KEY: testing
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_ENDPOINT_URL: http://moto:5000
+  AWS_ENDPOINT_URL_SNS: http://moto:5000
+  AWS_ENDPOINT_URL_SQS: http://moto:5000
+  NO_PROXY: "moto,db,localhost,127.0.0.1"
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  ALL_PROXY: ""
+
+services:
+  moto:
+    image: motoserver/moto:5.1.17
+    environment: *local-aws
+    volumes:
+      - ./emulator.py:/lab/emulator.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/moto-api/')"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: pay08
+      POSTGRES_USER: pay08
+      POSTGRES_PASSWORD: local-test-only
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pay08", "-d", "pay08"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    image: mcr.microsoft.com/dotnet/aspnet:8.0
+    working_dir: /app
+    command: ["dotnet", "FCG.Payments.Api.dll"]
+    volumes:
+      - ../../src/FCG.Payments.Api/bin/Pay08:/app:ro
+    environment:
+      <<: *local-aws
+      ASPNETCORE_ENVIRONMENT: Development
+      DemonstracaoLocal__Habilitada: "true"
+      ConnectionStrings__PaymentsDatabase: "Host=db;Database=pay08;Username=pay08;Password=local-test-only"
+      RabbitMq__Enabled: "false"
+      AWS__Region: us-east-1
+      AWS__Messaging__Enabled: "true"
+      AWS__Messaging__OrderPlacedConsumerEnabled: "true"
+      AWS__Messaging__OrderPlacedQueueUrl: http://moto:5000/123456789012/pay08-orders
+      AWS__Messaging__PaymentProcessedTopicArn: arn:aws:sns:us-east-1:123456789012:PaymentProcessedEvent
+      AWS__Messaging__WaitTimeSeconds: "1"
+      AWS__Messaging__VisibilityTimeoutSeconds: "3"
+      AWS__Messaging__SnsPublishTimeoutSeconds: "5"
+      PaymentOutbox__PollingIntervalSeconds: "1"
+      Logging__LogLevel__Microsoft.EntityFrameworkCore: Warning
+    depends_on:
+      db:
+        condition: service_healthy
+      moto:
+        condition: service_healthy
+
+networks:
+  default:
+    internal: true
+    labels:
+      fcg.pay08.owner: payments-local-lab

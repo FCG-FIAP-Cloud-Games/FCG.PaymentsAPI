@@ -1,8 +1,8 @@
-using System.Text.Json;
 using FCG.Payments.Application.Messaging;
 using FCG.Payments.Infrastructure.Data.EF.Context;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace FCG.Payments.Infrastructure.Messaging;
 
@@ -10,12 +10,11 @@ public sealed class PaymentOutboxDispatcher(
     PaymentsDbContext dbContext,
     IPaymentProcessedEventPublisher publisher,
     TimeProvider timeProvider,
+    IOptions<PaymentOutboxOptions> options,
     ILogger<PaymentOutboxDispatcher> logger)
 {
-    private const string PaymentProcessedExchange = "PaymentProcessedEvent";
     private const int BatchSize = 20;
-    private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(2);
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(PaymentOutboxOptions.LeaseSeconds);
 
     public async Task<int> DispatchPendingAsync(CancellationToken cancellationToken = default)
     {
@@ -76,15 +75,11 @@ public sealed class PaymentOutboxDispatcher(
             }
 
             logger.LogInformation(
-                "Publishing PaymentProcessedEvent to RabbitMQ exchange {Exchange}. EventId={EventId}, CorrelationId={CorrelationId}, PaymentId={PaymentId}, OrderId={OrderId}, Status={Status}, Attempt={Attempt}, Payload={Payload}",
-                PaymentProcessedExchange,
+                "Publishing PaymentProcessedEvent. Publisher={Publisher}, EventId={EventId}, CorrelationId={CorrelationId}, Attempt={Attempt}",
+                publisher.GetType().Name,
                 paymentEvent.EventId,
                 paymentEvent.CorrelationId,
-                paymentEvent.PaymentId,
-                paymentEvent.OrderId,
-                paymentEvent.Status,
-                outboxMessage.Attempts,
-                JsonSerializer.Serialize(paymentEvent, JsonOptions));
+                outboxMessage.Attempts);
 
             try
             {
@@ -101,12 +96,10 @@ public sealed class PaymentOutboxDispatcher(
                 {
                     dispatchedCount++;
                     logger.LogInformation(
-                        "Published PaymentProcessedEvent. EventId={EventId}, CorrelationId={CorrelationId}, PaymentId={PaymentId}, OrderId={OrderId}, Status={Status}, Attempt={Attempt}",
+                        "Published PaymentProcessedEvent. Publisher={Publisher}, EventId={EventId}, CorrelationId={CorrelationId}, Attempt={Attempt}",
+                        publisher.GetType().Name,
                         paymentEvent.EventId,
                         paymentEvent.CorrelationId,
-                        paymentEvent.PaymentId,
-                        paymentEvent.OrderId,
-                        paymentEvent.Status,
                         outboxMessage.Attempts);
                 }
             }
@@ -114,14 +107,11 @@ public sealed class PaymentOutboxDispatcher(
             {
                 await ScheduleRetryAsync(outboxMessage, leaseId, cancellationToken);
                 logger.LogWarning(
-                    exception,
-                    "PaymentProcessedEvent publication failed to RabbitMQ exchange {Exchange}. EventId={EventId}, CorrelationId={CorrelationId}, PaymentId={PaymentId}, OrderId={OrderId}, Status={Status}, Attempt={Attempt}",
-                    PaymentProcessedExchange,
+                    "PaymentProcessedEvent dispatch failed. Publisher={Publisher}, ErrorType={ErrorType}, EventId={EventId}, CorrelationId={CorrelationId}, Attempt={Attempt}",
+                    publisher.GetType().Name,
+                    exception.GetType().Name,
                     paymentEvent.EventId,
                     paymentEvent.CorrelationId,
-                    paymentEvent.PaymentId,
-                    paymentEvent.OrderId,
-                    paymentEvent.Status,
                     outboxMessage.Attempts);
             }
         }
@@ -134,7 +124,8 @@ public sealed class PaymentOutboxDispatcher(
         Guid leaseId,
         CancellationToken cancellationToken)
     {
-        var retrySeconds = Math.Min(60, Math.Pow(2, Math.Min(message.Attempts - 1, 6)));
+        var retrySeconds = Math.Min(options.Value.MaxRetrySeconds,
+            options.Value.InitialRetrySeconds * Math.Pow(2, message.Attempts - 1));
         var nextAttemptAt = timeProvider.GetUtcNow().UtcDateTime.AddSeconds(retrySeconds);
         return dbContext.OutboxMessages
             .Where(candidate => candidate.Id == message.Id && candidate.LeaseId == leaseId && candidate.PublishedAt == null)

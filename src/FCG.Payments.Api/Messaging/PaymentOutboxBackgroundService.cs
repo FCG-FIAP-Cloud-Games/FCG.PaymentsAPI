@@ -1,16 +1,16 @@
 using FCG.Payments.Infrastructure.Messaging;
+using Microsoft.Extensions.Options;
 
 namespace FCG.Payments.Api.Messaging;
 
 public sealed class PaymentOutboxBackgroundService(
     IServiceScopeFactory scopeFactory,
+    IOptions<PaymentOutboxOptions> options,
     ILogger<PaymentOutboxBackgroundService> logger) : BackgroundService
 {
-    private static readonly TimeSpan PollingInterval = TimeSpan.FromSeconds(2);
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(PollingInterval);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(options.Value.PollingIntervalSeconds));
         do
         {
             try
@@ -25,7 +25,7 @@ public sealed class PaymentOutboxBackgroundService(
             }
             catch (Exception exception)
             {
-                logger.LogError(exception, "Payment outbox polling failed.");
+                logger.LogError("Payment outbox polling failed. ErrorType={ErrorType}", exception.GetType().Name);
             }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken));

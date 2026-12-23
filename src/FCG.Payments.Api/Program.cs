@@ -15,6 +15,7 @@ builder.Services.AddSwaggerGen();
 builder.Services.AddPaymentsApplication();
 builder.Services.AddPaymentsInfrastructure(builder.Configuration);
 builder.Services.AddPaymentsMessaging(builder.Configuration);
+var rabbitMqEnabled = builder.Configuration.GetValue("RabbitMq:Enabled", true);
 
 var app = builder.Build();
 
@@ -33,7 +34,7 @@ if (app.Environment.IsDevelopment())
     app.UseSwagger();
     app.UseSwaggerUI();
 
-    if (builder.Configuration.GetValue("RabbitMq:Enabled", true))
+    if (rabbitMqEnabled)
     {
         app.MapPaymentMessageTestEndpoints();
     }
@@ -41,7 +42,8 @@ if (app.Environment.IsDevelopment())
 
 app.MapHealthChecks("/health", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
 {
-    Predicate = check => !string.Equals(check.Name, "masstransit-bus", StringComparison.OrdinalIgnoreCase)
+    Predicate = check => !rabbitMqEnabled ||
+        !string.Equals(check.Name, "masstransit-bus", StringComparison.OrdinalIgnoreCase)
 });
 app.MapHealthChecks("/health/ready");
 
